@@ -32,17 +32,27 @@ Upload card/bank transactions; SubTrack finds recurring subscriptions, catches p
 3. Note: Streamlit Cloud's disk is ephemeral, so accounts reset on redeploy; use a persistent volume (Docker) or a hosted DB for production.
 
 ## Run
+**Full stack (React + FastAPI)**
 ```
 pip install -r requirements.txt
-python make_sample.py
-streamlit run app.py          # dashboard
-uvicorn api:app               # API docs at /docs
-pytest
-docker build -t subtrack . && docker run -p 8501:8501 subtrack
+alembic upgrade head                      # create the schema (dev also auto-creates it)
+cd frontend && npm ci && npm run build    # or `npm run dev` for hot reload on :5173
+cd .. && uvicorn server.main:app          # app + SPA on :8000, API docs at /docs
 ```
+**Production-like (Postgres):** copy `.env.example` to `.env`, then `docker compose up --build`.
+
+**Lightweight demo (Streamlit):** `streamlit run app.py`. **Tests:** `pytest` (backend), `cd frontend && npm test`.
 
 ## Architecture
-`categorizer.py` (cleaning) -> `analysis.py` (pure, tested analytics) -> `app.py` (Streamlit UI) / `api.py` (FastAPI). Security: `crypto.py` (scrypt, AES-GCM, vault format), `storage.py` (encrypted SQLite, lockout, MFA), `totp.py`, `ratelimit.py`, `vault_component/` (browser WebCrypto).
+```
+React + TypeScript SPA (frontend/)  --JSON/HTTPS-->  FastAPI (server/)
+   in-memory access token                routers  -> services -> repositories -> SQLAlchemy -> SQLite/Postgres
+   httpOnly refresh cookie               Pydantic schemas, Alembic migrations, rate limits, audit log
+                                         pure domain logic: analysis, categorizer, plans, pricing, household, business
+```
+- **Zero-knowledge data**: each user has a random data key wrapped by a scrypt key from their password. Transactions are AES-256-GCM encrypted rows; the server can't read them at rest.
+- **Sessions**: short-lived JWT access token (carries the data key sealed under a server secret) plus rotating opaque refresh tokens with reuse detection that revokes the whole family. API keys (`sk_...`) also work as bearer tokens.
+- **Layers**: `server/api` (HTTP only) -> `server/services` (business rules) -> `server/repositories` (queries) -> `server/db` (models/session). Legacy Streamlit demo uses `storage.py`; the browser-side vault lives only in the demo.
 
 ## Business case
 Consumers lose hundreds per year to forgotten and creeping subscriptions. Revenue paths: freemium with bank sync (Plaid) as the paid tier, affiliate commissions on cheaper-plan switches, and a B2B SaaS-spend version for small businesses. The API enables embedding in fintech apps.

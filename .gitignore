@@ -2,3 +2,6 @@ __pycache__/
 .pytest_cache/
 *.db
 .venv/
+node_modules/
+frontend/dist/
+.env

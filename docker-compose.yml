@@ -1,0 +1,24 @@
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: subtrack
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set in .env}
+      POSTGRES_DB: subtrack
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U subtrack"]
+      interval: 5s
+      retries: 10
+  app:
+    build: .
+    depends_on:
+      db: { condition: service_healthy }
+    environment:
+      SUBTRACK_DATABASE_URL: postgresql+psycopg://subtrack:${POSTGRES_PASSWORD}@db:5432/subtrack
+      SUBTRACK_SECRET_KEY: ${SUBTRACK_SECRET_KEY:?set in .env}
+      SUBTRACK_COOKIE_SECURE: "false"   # set true behind HTTPS
+      SUBTRACK_ADMIN_USERNAMES: '["admin"]'
+    ports: ["8000:8000"]
+volumes:
+  pgdata:
