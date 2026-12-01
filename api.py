@@ -2,19 +2,38 @@
 import io
 
 import pandas as pd
-from fastapi import Depends, FastAPI, File, Header, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, Header, HTTPException, Request, UploadFile
 
 import storage
 from analysis import (detect_anomalies, detect_subscriptions, health_score, load_transactions,
                       savings_insights, upcoming_renewals)
+from ratelimit import RateLimiter
 
 app = FastAPI(title="SubTrack API", version="1.0")
 
+REQUESTS = RateLimiter(limit=30, window=60)       # all calls per client IP
+AUTH_FAILURES = RateLimiter(limit=5, window=300)  # bad tokens per client IP (blocks token guessing)
 
-def require_token(authorization: str = Header(default="")):
-    """Bearer-token auth; tokens are compared via their SHA-256 hash."""
+
+def _client(request: Request) -> str:
+    return request.client.host if request.client else "unknown"
+
+
+def _too_many(limiter: RateLimiter, key: str):
+    raise HTTPException(status_code=429, detail="Rate limit exceeded",
+                        headers={"Retry-After": str(limiter.retry_after(key))})
+
+
+def require_token(request: Request, authorization: str = Header(default="")):
+    """Bearer-token auth with per-IP rate limiting; tokens are looked up by SHA-256 hash."""
+    ip = _client(request)
+    if not REQUESTS.allow(ip):
+        _too_many(REQUESTS, ip)
+    if AUTH_FAILURES.is_limited(ip):
+        _too_many(AUTH_FAILURES, ip)
     token = authorization.removeprefix("Bearer ").strip()
     if not token or storage.user_for_token(token) is None:
+        AUTH_FAILURES.allow(ip)
         raise HTTPException(status_code=401, detail="Missing or invalid API token",
                             headers={"WWW-Authenticate": "Bearer"})
 

@@ -1,8 +1,14 @@
+import base64
+import io
+
 import pandas as pd
 import plotly.express as px
+import segno
 import streamlit as st
+import streamlit.components.v1 as components
 
 import storage
+import totp
 from analysis import (active_subscriptions, detect_anomalies, detect_subscriptions, forecast_spend,
                       health_score, load_transactions, monthly_spend, savings_insights,
                       simulate_cancellations, upcoming_renewals)
@@ -12,6 +18,39 @@ st.title("💸 SubTrack")
 st.caption("Find forgotten subscriptions, catch price hikes, forecast renewals, and see what you'd save.")
 
 ss = st.session_state  # the encryption key lives only in this in-memory session, never on disk
+vault_widget = components.declare_component("subtrack_vault", path="vault_component")
+
+
+def mfa_panel():
+    if storage.mfa_enabled(ss.user):
+        st.write("✅ Two-factor authentication is on")
+        if st.button("Turn off 2FA"):
+            storage.disable_mfa(ss.user)
+            st.rerun()
+    elif "mfa_secret" not in ss:
+        if st.button("Set up two-factor authentication"):
+            ss.mfa_secret = totp.generate_secret()
+            st.rerun()
+    else:
+        uri = totp.provisioning_uri(ss.mfa_secret, ss.user)
+        png = io.BytesIO()
+        segno.make(uri).save(png, kind="png", scale=5, border=2)
+        st.image(png.getvalue(), caption="Scan with Google Authenticator, Authy, 1Password...")
+        st.code(ss.mfa_secret, language=None)
+        code = st.text_input("Enter the 6-digit code to confirm")
+        if st.button("Enable 2FA"):
+            try:
+                ss.recovery_codes = storage.enable_mfa(ss.user, ss.key, ss.mfa_secret, code)
+                del ss["mfa_secret"]
+                st.rerun()
+            except storage.AuthError as e:
+                st.error(str(e))
+    if "recovery_codes" in ss:
+        st.warning("Save these one-time recovery codes now - they won't be shown again.")
+        st.code("\n".join(ss.recovery_codes), language=None)
+        if st.button("I've saved them"):
+            del ss["recovery_codes"]
+            st.rerun()
 
 
 def auth_sidebar():
@@ -21,7 +60,8 @@ def auth_sidebar():
         if st.button("Sign out"):
             ss.clear()
             st.rerun()
-        with st.expander("Account & API"):
+        with st.expander("Security & API"):
+            mfa_panel()
             if st.button("Generate API token"):
                 st.code(storage.issue_api_token(ss.user))
                 st.caption("Shown once - only its hash is stored.")
@@ -35,15 +75,36 @@ def auth_sidebar():
         st.caption("Guest data stays in this session and is never stored.")
         return
     u, p = st.text_input("Username"), st.text_input("Password", type="password")
+    otp = st.text_input("Authentication or recovery code (if 2FA is on)") if mode == "Sign in" else None
     if st.button(mode):
         try:
-            key = storage.login(u, p) if mode == "Sign in" else storage.register(u, p)
+            key = storage.login(u, p, otp) if mode == "Sign in" else storage.register(u, p)
             ss.user, ss.key = u.strip().lower(), key
             st.rerun()
-        except storage.AuthError as e:
+        except storage.MFARequired as e:
+            st.warning(str(e))
+        except storage.AuthError as e:  # includes LockedOut
             st.error(str(e))
     if mode == "Register":
         st.caption("Your password derives your encryption key. We can't recover it - if you forget it, your data is unreadable.")
+
+
+def vault_sidebar():
+    """Browser-side encryption: the passphrase and key never reach the server."""
+    with st.expander("🔐 Zero-knowledge vault"):
+        st.caption("Encrypted in your browser with a passphrase the server never sees. "
+                   "The server stores only ciphertext it cannot read.")
+        sealed = storage.load_vault(ss.user)
+        msg = vault_widget(sealed=base64.b64encode(sealed).decode() if sealed else None, key="vault", default=None)
+        if msg and msg.get("ts") != ss.get("vault_ts"):
+            ss.vault_ts = msg["ts"]
+            if msg["action"] == "seal":
+                storage.save_vault(ss.user, base64.b64decode(msg["blob"]))
+                st.rerun()
+            elif msg["action"] == "open":
+                ss.vault_csv = msg["csv"]
+        if "vault_csv" in ss:
+            st.success("Vault unlocked - analyzing it below (kept in this session only).")
 
 
 with st.sidebar:
@@ -51,14 +112,17 @@ with st.sidebar:
     st.header("Data")
     up = st.file_uploader("Transactions CSV (date, description, amount[, category])", type="csv")
     signed_in = "user" in ss
+    if signed_in:
+        vault_sidebar()
     use_history = st.toggle("Include saved history", value=False, disabled=not signed_in)
     default_budget = storage.get_budget(ss.user, ss.key) if signed_in else 150.0
     budget = st.number_input("Monthly subscription budget ($)", 0.0, 5000.0, default_budget, 10.0)
     if signed_in and budget != default_budget:
         storage.set_budget(ss.user, ss.key, budget)
 
+source = up if up is not None else io.StringIO(ss["vault_csv"]) if "vault_csv" in ss else "sample_data.csv"
 try:
-    df = load_transactions(up if up is not None else "sample_data.csv")
+    df = load_transactions(source)
 except Exception as e:
     st.error(f"Could not read file: {e}")
     st.stop()
@@ -69,7 +133,7 @@ if use_history:
     hist = storage.load_history(ss.user, ss.key)
     if not hist.empty:
         df = pd.concat([hist, df]).drop_duplicates(["date", "description", "amount"]).sort_values("date")
-if up is None:
+if up is None and "vault_csv" not in ss:
     st.sidebar.info("Showing bundled sample data.")
 
 today = df["date"].max()

@@ -110,11 +110,11 @@ def test_password_hashing():
 
 def test_register_login_and_validation(db):
     key = storage.register("Alice", "a-long-password", db)
-    assert storage.login("alice", "a-long-password", db) == key
+    assert storage.login("alice", "a-long-password", path=db) == key
     with pytest.raises(storage.AuthError):
-        storage.login("alice", "wrong-password!", db)
+        storage.login("alice", "wrong-password!", path=db)
     with pytest.raises(storage.AuthError):
-        storage.login("nobody", "a-long-password", db)
+        storage.login("nobody", "a-long-password", path=db)
     with pytest.raises(storage.AuthError):
         storage.register("alice", "another-password", db)
     with pytest.raises(storage.AuthError):
@@ -143,7 +143,7 @@ def test_delete_account(db):
     storage.delete_account("alice", db)
     assert storage.load_history("alice", k, db).empty
     with pytest.raises(storage.AuthError):
-        storage.login("alice", "a-long-password", db)
+        storage.login("alice", "a-long-password", path=db)
 
 
 def test_api_requires_token(db, monkeypatch):
@@ -160,5 +160,119 @@ def test_api_requires_token(db, monkeypatch):
     assert r.status_code == 200 and r.json()["subscriptions"][0]["merchant"] == "HULU"
     bad = {"file": ("t.csv", "a,b\n1,2")}
     assert client.post("/analyze", files=bad, headers={"Authorization": f"Bearer {token}"}).status_code == 422
+
+
+# ---- rate limiting, lockout, MFA, vault ----
+import base64
+
+import totp
+from ratelimit import RateLimiter
+
+PW = "a-long-password"
+
+
+def test_rate_limiter_window():
+    rl = RateLimiter(limit=3, window=60)
+    assert [rl.allow("ip", now=t) for t in (0, 1, 2, 3)] == [True, True, True, False]
+    assert rl.is_limited("ip", now=10) and rl.retry_after("ip", now=10) == 51
+    assert rl.allow("ip", now=61)  # oldest hit expired
+    assert rl.allow("other", now=3)  # keys are independent
+
+
+def test_api_rate_limits(db, monkeypatch):
+    import api
+    monkeypatch.setattr(api, "REQUESTS", RateLimiter(3, 60))
+    monkeypatch.setattr(api, "AUTH_FAILURES", RateLimiter(2, 60))
+    monkeypatch.setattr(storage, "user_for_token", lambda t: None)
+    client = TestClient(app)
+    files = {"file": ("t.csv", "date,description,amount\n")}
+    h = {"Authorization": "Bearer guess"}
+    assert [client.post("/analyze", files=files, headers=h).status_code for _ in range(3)] == [401, 401, 429]
+    monkeypatch.setattr(api, "REQUESTS", RateLimiter(100, 60))
+    assert client.post("/analyze", files=files, headers=h).status_code == 429  # failure limiter still tripped
+
+
+def test_login_lockout_and_expiry(db):
+    storage.register("alice", PW, db)
+    for _ in range(storage.MAX_FAILS):
+        with pytest.raises(storage.AuthError):
+            storage.login("alice", "wrong-password!", path=db, now=1000)
+    with pytest.raises(storage.LockedOut):  # even the right password is refused while locked
+        storage.login("alice", PW, path=db, now=1001)
+    assert storage.login("alice", PW, path=db, now=1000 + storage.BASE_LOCK + 1)  # lock expired
+    with pytest.raises(storage.AuthError):  # success cleared the counter
+        storage.login("alice", "wrong-password!", path=db, now=5000)
+    with pytest.raises(storage.AuthError) as e:
+        storage.login("alice", "wrong-password!", path=db, now=5001)
+    assert not isinstance(e.value, storage.LockedOut)
+
+
+def test_lockout_applies_to_unknown_users(db):
+    for _ in range(storage.MAX_FAILS):
+        with pytest.raises(storage.AuthError):
+            storage.login("ghost", "whatever-pass", path=db, now=0)
+    with pytest.raises(storage.LockedOut):
+        storage.login("ghost", "whatever-pass", path=db, now=1)
+
+
+def test_totp_rfc6238_vectors():
+    secret = base64.b32encode(b"12345678901234567890").decode()
+    for t, expected in [(59, "94287082"), (1111111109, "07081804"), (20000000000, "65353130")]:
+        assert totp.code_at(secret, t, digits=8) == expected
+    assert totp.verify(secret, totp.code_at(secret, 1000), 1000) is not None
+    assert totp.verify(secret, totp.code_at(secret, 1000), 1000 + 300) is None  # expired
+    assert totp.verify(secret, "abc123", 1000) is None
+
+
+def test_mfa_flow(db):
+    key = storage.register("alice", PW, db)
+    secret = totp.generate_secret()
+    t0 = 1_700_000_000
+    with pytest.raises(storage.AuthError):
+        storage.enable_mfa("alice", key, secret, "000000", db, now=t0)
+    recovery = storage.enable_mfa("alice", key, secret, totp.code_at(secret, t0), db, now=t0)
+    assert storage.mfa_enabled("alice", db) and len(recovery) == storage.RECOVERY_CODES
+
+    with pytest.raises(storage.MFARequired):
+        storage.login("alice", PW, path=db, now=t0)
+    with pytest.raises(storage.AuthError):
+        storage.login("alice", PW, "000000", path=db, now=t0 + 60)
+    assert storage.login("alice", PW, totp.code_at(secret, t0 + 90), path=db, now=t0 + 90) == key
+    with pytest.raises(storage.AuthError):  # replaying the same code is rejected
+        storage.login("alice", PW, totp.code_at(secret, t0 + 90), path=db, now=t0 + 95)
+    assert storage.login("alice", PW, recovery[0], path=db, now=t0 + 200) == key
+    with pytest.raises(storage.AuthError):  # recovery codes are single-use
+        storage.login("alice", PW, recovery[0], path=db, now=t0 + 300)
+    raw = open(db, "rb").read()
+    assert secret.encode() not in raw  # TOTP secret is encrypted at rest
+    storage.disable_mfa("alice", db)
+    assert storage.login("alice", PW, path=db, now=t0 + 400) == key
+
+
+def test_mfa_not_probeable_without_password(db):
+    key = storage.register("alice", PW, db)
+    secret = totp.generate_secret()
+    storage.enable_mfa("alice", key, secret, totp.code_at(secret, 1000), db, now=1000)
+    with pytest.raises(storage.AuthError) as e:
+        storage.login("alice", "wrong-password!", totp.code_at(secret, 2000), path=db, now=2000)
+    assert not isinstance(e.value, storage.MFARequired)
+
+
+def test_vault_roundtrip_and_server_storage(db):
+    storage.register("alice", PW, db)
+    blob = crypto.vault_seal("vault-pass-1", "date,description,amount\n2026-01-01,HULU,10")
+    storage.save_vault("alice", blob, db)
+    stored = storage.load_vault("alice", db)
+    assert stored == blob and b"HULU" not in stored
+    assert "HULU" in crypto.vault_open("vault-pass-1", stored)
+    with pytest.raises(crypto.DecryptionError):
+        crypto.vault_open("wrong-pass", stored)
+
+
+def test_vault_browser_interop():
+    # Produced by vault_component/vaultcrypto.js (WebCrypto) running in headless Edge.
+    browser_blob = base64.b64decode(
+        "U1YxolZpCVPvk2kFQtJ0ckFkeL3BrZh4yD6Qtz0vpum8euN0oBjlel1/3yfHp9OrtBK0vHRNtUxwfeVUoaY6MKo=")
+    assert crypto.vault_open("js-pass-2", browser_blob) == "hello from browser"
 
 

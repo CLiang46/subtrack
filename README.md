@@ -15,8 +15,9 @@ Upload card/bank transactions; SubTrack finds recurring subscriptions, catches p
 - **Subscription health score** (0-100) and monthly budget alerts
 - **SQLite history** with de-duplicated imports
 - **REST API** (FastAPI) - `POST /analyze` with a CSV, JSON out
-- **Encrypted multi-user accounts** (scrypt password hashing, AES-256-GCM at rest) and token-authenticated API
-- Dockerfile, GitHub Actions CI, 15 tests
+- **Encrypted multi-user accounts** (scrypt password hashing, AES-256-GCM at rest), **TOTP two-factor auth**, **login lockout & API rate limiting**, and a **browser-side encrypted vault** (WebCrypto)
+- Token-authenticated REST API
+- Dockerfile, GitHub Actions CI, 24 tests
 
 ## Run
 ```
@@ -29,7 +30,7 @@ docker build -t subtrack . && docker run -p 8501:8501 subtrack
 ```
 
 ## Architecture
-`categorizer.py` (cleaning) -> `analysis.py` (pure, tested analytics) -> `app.py` (Streamlit UI) / `api.py` (FastAPI); `storage.py` persists to SQLite.
+`categorizer.py` (cleaning) -> `analysis.py` (pure, tested analytics) -> `app.py` (Streamlit UI) / `api.py` (FastAPI). Security: `crypto.py` (scrypt, AES-GCM, vault format), `storage.py` (encrypted SQLite, lockout, MFA), `totp.py`, `ratelimit.py`, `vault_component/` (browser WebCrypto).
 
 ## Business case
 Consumers lose hundreds per year to forgotten and creeping subscriptions. Revenue paths: freemium with bank sync (Plaid) as the paid tier, affiliate commissions on cheaper-plan switches, and a B2B SaaS-spend version for small businesses. The API enables embedding in fintech apps.
@@ -43,9 +44,12 @@ Consumers lose hundreds per year to forgotten and creeping subscriptions. Revenu
 | Integrity | GCM auth tags + AAD binding each record to its user/row; tampering or wrong key raises `DecryptionError` |
 | Dedupe | Keyed HMAC-SHA256 fingerprints, so duplicates are detected without storing plaintext |
 | API auth | Bearer tokens, stored only as SHA-256 hashes; shown once; 5 MB upload cap |
+| Brute force | Login lockout after 5 failures (15 min, doubling per further failure, capped at 24 h), tracked even for unknown usernames; API limited to 30 req/min per IP plus a 5-bad-token/5-min block |
+| 2FA (TOTP) | RFC 6238 authenticator codes (QR enrollment, replay-protected); secret encrypted with the user's key; 8 single-use hashed recovery codes; codes are only checked after the password is correct |
+| Browser-side vault | WebCrypto AES-256-GCM + PBKDF2-SHA256 (210k iterations) in the browser; the server stores only ciphertext and never sees the passphrase. Format is cross-tested against Python and a real browser engine |
 | Privacy | Guest mode stores nothing; one-click account deletion (right to erasure) |
 
-**Limits (honest threat model):** this is encryption at rest with a zero-knowledge key design, not browser-side end-to-end encryption - the Streamlit server briefly sees plaintext while analyzing. Transit security requires HTTPS (provided by Streamlit Cloud / a reverse proxy). Roadmap: client-side WebCrypto, MFA, rate limiting.
+**Limits (honest threat model):** the vault passphrase never reaches the server, but to *analyze* a vault the browser sends the decrypted CSV to the Streamlit server for the session, so the server briefly sees plaintext (full client-side analytics would need the analysis ported to the browser). Account-level data is encrypted at rest with a key derived from the password. Rate limiting is in-memory per process (use a shared store like Redis behind multiple workers). Transit security requires HTTPS (provided by Streamlit Cloud / a reverse proxy).
 
 ## Roadmap
-Plaid bank sync, email/SMS renewal alerts, user accounts, ML-based merchant matching, cancellation-link directory.
+Plaid bank sync, email/SMS renewal alerts, ML-based merchant matching, cancellation-link directory, porting analytics to the browser for fully client-side analysis, Redis-backed rate limiting.

@@ -58,6 +58,26 @@ def row_id(key: bytes, *parts) -> str:
     return hmac.new(mac_key, "|".join(map(str, parts)).encode(), hashlib.sha256).hexdigest()
 
 
+VAULT_MAGIC, VAULT_ITER = b"SV1", 210_000
+
+
+def vault_seal(passphrase: str, text: str) -> bytes:
+    """Same format the browser produces (vault_component/vaultcrypto.js)."""
+    salt, nonce = os.urandom(16), os.urandom(NONCE_BYTES)
+    key = hashlib.pbkdf2_hmac("sha256", passphrase.encode(), salt, VAULT_ITER, 32)
+    return VAULT_MAGIC + salt + nonce + AESGCM(key).encrypt(nonce, text.encode(), None)
+
+
+def vault_open(passphrase: str, blob: bytes) -> str:
+    if len(blob) < 47 or blob[:3] != VAULT_MAGIC:
+        raise DecryptionError("not a SubTrack vault")
+    key = hashlib.pbkdf2_hmac("sha256", passphrase.encode(), blob[3:19], VAULT_ITER, 32)
+    try:
+        return AESGCM(key).decrypt(blob[19:31], blob[31:], None).decode()
+    except InvalidTag as e:
+        raise DecryptionError("wrong passphrase or corrupted vault") from e
+
+
 def hash_token(token: str) -> str:
     """API tokens are stored only as SHA-256 hashes (tokens are high-entropy)."""
     return hashlib.sha256(token.encode()).hexdigest()
