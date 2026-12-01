@@ -2,12 +2,24 @@
 import io
 
 import pandas as pd
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, Header, HTTPException, UploadFile
 
+import storage
 from analysis import (detect_anomalies, detect_subscriptions, health_score, load_transactions,
                       savings_insights, upcoming_renewals)
 
 app = FastAPI(title="SubTrack API", version="1.0")
+
+
+def require_token(authorization: str = Header(default="")):
+    """Bearer-token auth; tokens are compared via their SHA-256 hash."""
+    token = authorization.removeprefix("Bearer ").strip()
+    if not token or storage.user_for_token(token) is None:
+        raise HTTPException(status_code=401, detail="Missing or invalid API token",
+                            headers={"WWW-Authenticate": "Bearer"})
+
+
+MAX_UPLOAD = 5 * 1024 * 1024
 
 
 def _dates(frame, col):
@@ -21,10 +33,13 @@ def health():
     return {"status": "ok"}
 
 
-@app.post("/analyze")
+@app.post("/analyze", dependencies=[Depends(require_token)])
 async def analyze(file: UploadFile = File(...)):
+    raw = await file.read(MAX_UPLOAD + 1)
+    if len(raw) > MAX_UPLOAD:
+        raise HTTPException(status_code=413, detail="File too large (5 MB max)")
     try:
-        df = load_transactions(io.BytesIO(await file.read()))
+        df = load_transactions(io.BytesIO(raw))
     except Exception as e:
         raise HTTPException(status_code=422, detail=str(e))
     today = df["date"].max()

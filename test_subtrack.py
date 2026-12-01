@@ -77,18 +77,88 @@ def test_simulator_and_score():
     assert 0 <= health_score(df, s, []) <= 100
 
 
-def test_storage_dedupes(tmp_path):
-    db = str(tmp_path / "t.db")
+import crypto
+import storage
+
+
+@pytest.fixture
+def db(tmp_path):
+    return str(tmp_path / "t.db")
+
+
+def test_crypto_roundtrip_and_tamper():
+    key = crypto.derive_key("correct horse", crypto.new_salt())
+    blob = crypto.encrypt(key, {"a": 1}, aad=b"x")
+    assert crypto.decrypt(key, blob, aad=b"x") == {"a": 1}
+    assert crypto.encrypt(key, {"a": 1}) != crypto.encrypt(key, {"a": 1})  # random nonce
+    with pytest.raises(crypto.DecryptionError):
+        crypto.decrypt(key, blob, aad=b"other")  # wrong context
+    with pytest.raises(crypto.DecryptionError):
+        crypto.decrypt(key, blob[:-1] + bytes([blob[-1] ^ 1]), aad=b"x")  # tampered
+    with pytest.raises(crypto.DecryptionError):
+        crypto.decrypt(crypto.derive_key("nope", crypto.new_salt()), blob, aad=b"x")
+
+
+def test_password_hashing():
+    salt = crypto.new_salt()
+    h = crypto.hash_password("hunter2hunter2", salt)
+    assert crypto.verify_password("hunter2hunter2", salt, h)
+    assert not crypto.verify_password("hunter3hunter3", salt, h)
+    assert h != crypto.hash_password("hunter2hunter2", crypto.new_salt())  # salted
+    assert crypto.derive_key("hunter2hunter2", salt) != h  # auth hash can't decrypt data
+
+
+def test_register_login_and_validation(db):
+    key = storage.register("Alice", "a-long-password", db)
+    assert storage.login("alice", "a-long-password", db) == key
+    with pytest.raises(storage.AuthError):
+        storage.login("alice", "wrong-password!", db)
+    with pytest.raises(storage.AuthError):
+        storage.login("nobody", "a-long-password", db)
+    with pytest.raises(storage.AuthError):
+        storage.register("alice", "another-password", db)
+    with pytest.raises(storage.AuthError):
+        storage.register("bob", "short", db)
+
+
+def test_storage_encrypted_deduped_and_isolated(db):
+    ka = storage.register("alice", "a-long-password", db)
+    kb = storage.register("bob", "b-long-password", db)
     df = load_transactions(csv(monthly("hulu", 10, 3)))
-    assert storage.save_transactions(df, db) == 3
-    assert storage.save_transactions(df, db) == 0
-    storage.set_budget(99, db)
-    assert storage.get_budget(db) == 99 and len(storage.load_history(db)) == 3
+    assert storage.save_transactions("alice", ka, df, db) == 3
+    assert storage.save_transactions("alice", ka, df, db) == 0
+    assert len(storage.load_history("alice", ka, db)) == 3
+    assert storage.load_history("bob", kb, db).empty
+    storage.set_budget("alice", ka, 99, db)
+    assert storage.get_budget("alice", ka, db) == 99
+    with pytest.raises(crypto.DecryptionError):
+        storage.load_history("alice", kb, db)  # other user's key fails
+    raw = open(db, "rb").read()
+    assert b"HULU" not in raw and b"hulu" not in raw  # no plaintext on disk
 
 
-def test_api():
+def test_delete_account(db):
+    k = storage.register("alice", "a-long-password", db)
+    storage.save_transactions("alice", k, load_transactions(csv(monthly("hulu", 10, 3))), db)
+    storage.delete_account("alice", db)
+    assert storage.load_history("alice", k, db).empty
+    with pytest.raises(storage.AuthError):
+        storage.login("alice", "a-long-password", db)
+
+
+def test_api_requires_token(db, monkeypatch):
+    storage.register("alice", "a-long-password", db)
+    token = storage.issue_api_token("alice", db)
+    assert storage.user_for_token(token, db) == "alice"
+    assert storage.user_for_token("bogus", db) is None
+    monkeypatch.setattr(storage, "user_for_token", lambda t: "alice" if t == token else None)
     client = TestClient(app)
-    r = client.post("/analyze", files={"file": ("t.csv", "\n".join(["date,description,amount"] + monthly("hulu", 10, 5)))})
-    body = r.json()
-    assert r.status_code == 200 and body["subscriptions"][0]["merchant"] == "HULU"
-    assert client.post("/analyze", files={"file": ("t.csv", "a,b\n1,2")}).status_code == 422
+    files = {"file": ("t.csv", "\n".join(["date,description,amount"] + monthly("hulu", 10, 5)))}
+    assert client.post("/analyze", files=files).status_code == 401
+    assert client.post("/analyze", files=files, headers={"Authorization": "Bearer bogus"}).status_code == 401
+    r = client.post("/analyze", files=files, headers={"Authorization": f"Bearer {token}"})
+    assert r.status_code == 200 and r.json()["subscriptions"][0]["merchant"] == "HULU"
+    bad = {"file": ("t.csv", "a,b\n1,2")}
+    assert client.post("/analyze", files=bad, headers={"Authorization": f"Bearer {token}"}).status_code == 422
+
+

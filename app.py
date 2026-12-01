@@ -11,12 +11,51 @@ st.set_page_config(page_title="SubTrack", page_icon="💸", layout="wide")
 st.title("💸 SubTrack")
 st.caption("Find forgotten subscriptions, catch price hikes, forecast renewals, and see what you'd save.")
 
+ss = st.session_state  # the encryption key lives only in this in-memory session, never on disk
+
+
+def auth_sidebar():
+    st.header("Account")
+    if "user" in ss:
+        st.success(f"🔒 Signed in as {ss.user} (data encrypted at rest)")
+        if st.button("Sign out"):
+            ss.clear()
+            st.rerun()
+        with st.expander("Account & API"):
+            if st.button("Generate API token"):
+                st.code(storage.issue_api_token(ss.user))
+                st.caption("Shown once - only its hash is stored.")
+            if st.checkbox("I understand this permanently deletes all my data") and st.button("Delete account"):
+                storage.delete_account(ss.user)
+                ss.clear()
+                st.rerun()
+        return
+    mode = st.radio("Mode", ["Guest", "Sign in", "Register"], horizontal=True, label_visibility="collapsed")
+    if mode == "Guest":
+        st.caption("Guest data stays in this session and is never stored.")
+        return
+    u, p = st.text_input("Username"), st.text_input("Password", type="password")
+    if st.button(mode):
+        try:
+            key = storage.login(u, p) if mode == "Sign in" else storage.register(u, p)
+            ss.user, ss.key = u.strip().lower(), key
+            st.rerun()
+        except storage.AuthError as e:
+            st.error(str(e))
+    if mode == "Register":
+        st.caption("Your password derives your encryption key. We can't recover it - if you forget it, your data is unreadable.")
+
+
 with st.sidebar:
+    auth_sidebar()
     st.header("Data")
     up = st.file_uploader("Transactions CSV (date, description, amount[, category])", type="csv")
-    use_history = st.toggle("Include saved history", value=False)
-    budget = st.number_input("Monthly subscription budget ($)", 0.0, 5000.0, storage.get_budget(), 10.0)
-    storage.set_budget(budget)
+    signed_in = "user" in ss
+    use_history = st.toggle("Include saved history", value=False, disabled=not signed_in)
+    default_budget = storage.get_budget(ss.user, ss.key) if signed_in else 150.0
+    budget = st.number_input("Monthly subscription budget ($)", 0.0, 5000.0, default_budget, 10.0)
+    if signed_in and budget != default_budget:
+        storage.set_budget(ss.user, ss.key, budget)
 
 try:
     df = load_transactions(up if up is not None else "sample_data.csv")
@@ -24,10 +63,10 @@ except Exception as e:
     st.error(f"Could not read file: {e}")
     st.stop()
 
-if up is not None and st.sidebar.button("Save to history"):
-    st.sidebar.success(f"Saved {storage.save_transactions(df)} new transactions")
+if up is not None and signed_in and st.sidebar.button("Save to encrypted history"):
+    st.sidebar.success(f"Saved {storage.save_transactions(ss.user, ss.key, df)} new transactions")
 if use_history:
-    hist = storage.load_history()
+    hist = storage.load_history(ss.user, ss.key)
     if not hist.empty:
         df = pd.concat([hist, df]).drop_duplicates(["date", "description", "amount"]).sort_values("date")
 if up is None:
