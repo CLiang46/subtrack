@@ -17,7 +17,19 @@ Upload card/bank transactions; SubTrack finds recurring subscriptions, catches p
 - **REST API** (FastAPI) - `POST /analyze` with a CSV, JSON out
 - **Encrypted multi-user accounts** (scrypt password hashing, AES-256-GCM at rest), **TOTP two-factor auth**, **login lockout & API rate limiting**, and a **browser-side encrypted vault** (WebCrypto)
 - Token-authenticated REST API
-- Dockerfile, GitHub Actions CI, 24 tests
+- **Savings plan**: price-history tracking, price-hike alerts, cancellation links and cheaper-plan alternatives with an estimated affiliate-revenue model
+- **Renewal email alerts** (`alerts.py`, SMTP, scheduled via GitHub Actions)
+- **Household mode**: split subscriptions between members with minimal-transfer settlement
+- **Business (SaaS) mode**: unused-seat waste, overlapping tools, renewal exposure for small companies
+- **ML merchant categorizer** (TF-IDF char n-grams + logistic regression) that handles typos and unseen brands, with rules as the first pass
+- **Plaid sandbox bank sync** (`plaid_sync.py`; needs free sandbox keys, tested offline with a fake HTTP layer)
+- **Audit log + admin dashboard** (event names only, no secrets; set `SUBTRACK_ADMIN=<username>`)
+- Dockerfile, GitHub Actions CI, 32 tests
+
+## Deploy (free)
+1. Go to https://share.streamlit.io, choose `CLiang46/subtrack`, main file `app.py`.
+2. Optional secrets: `PLAID_CLIENT_ID`, `PLAID_SECRET`, `SUBTRACK_ADMIN`.
+3. Note: Streamlit Cloud's disk is ephemeral, so accounts reset on redeploy; use a persistent volume (Docker) or a hosted DB for production.
 
 ## Run
 ```
@@ -52,4 +64,4 @@ Consumers lose hundreds per year to forgotten and creeping subscriptions. Revenu
 **Limits (honest threat model):** the vault passphrase never reaches the server, but to *analyze* a vault the browser sends the decrypted CSV to the Streamlit server for the session, so the server briefly sees plaintext (full client-side analytics would need the analysis ported to the browser). Account-level data is encrypted at rest with a key derived from the password. Rate limiting is in-memory per process (use a shared store like Redis behind multiple workers). Transit security requires HTTPS (provided by Streamlit Cloud / a reverse proxy).
 
 ## Roadmap
-Plaid bank sync, email/SMS renewal alerts, ML-based merchant matching, cancellation-link directory, porting analytics to the browser for fully client-side analysis, Redis-backed rate limiting.
+Real bank sync in production (not just sandbox), SMS alerts, a fully client-side analytics engine, Redis-backed rate limiting, WebAuthn passkeys.

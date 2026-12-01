@@ -42,7 +42,38 @@ def _conn(path=DB):
     c.execute("CREATE TABLE IF NOT EXISTS settings (username TEXT PRIMARY KEY, blob BLOB)")
     c.execute("CREATE TABLE IF NOT EXISTS attempts (username TEXT PRIMARY KEY, fails INTEGER, locked_until REAL)")
     c.execute("CREATE TABLE IF NOT EXISTS vault (username TEXT PRIMARY KEY, blob BLOB)")
+    c.execute("CREATE TABLE IF NOT EXISTS audit (id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, username TEXT,"
+              " event TEXT)")
     return c
+
+
+def _log(c, username: str, event: str, now: float | None = None):
+    """Security audit trail. Stores event names only - never passwords, codes, or tokens."""
+    c.execute("INSERT INTO audit (ts, username, event) VALUES (?,?,?)",
+              (time.time() if now is None else now, username, event))
+
+
+def audit_log(username: str | None = None, limit: int = 100, path=DB) -> list[dict]:
+    q, args = "SELECT ts, username, event FROM audit", []
+    if username:
+        q, args = q + " WHERE username=?", [username]
+    with _conn(path) as c:
+        rows = c.execute(q + " ORDER BY id DESC LIMIT ?", args + [limit]).fetchall()
+    return [{"ts": r[0], "username": r[1], "event": r[2]} for r in rows]
+
+
+def admin_stats(path=DB) -> dict:
+    """Aggregate, non-sensitive metrics for an operator dashboard."""
+    with _conn(path) as c:
+        n = lambda sql: c.execute(sql).fetchone()[0]
+        events = dict(c.execute("SELECT event, COUNT(*) FROM audit GROUP BY event").fetchall())
+        return {
+            "users": n("SELECT COUNT(*) FROM users"),
+            "mfa_users": n("SELECT COUNT(*) FROM users WHERE mfa_blob IS NOT NULL"),
+            "api_users": n("SELECT COUNT(*) FROM users WHERE token_hash IS NOT NULL"),
+            "locked_now": n(f"SELECT COUNT(*) FROM attempts WHERE locked_until > {time.time()}"),
+            "events": events,
+        }
 
 
 def register(username: str, password: str, path=DB) -> bytes:
@@ -54,6 +85,7 @@ def register(username: str, password: str, path=DB) -> bytes:
         with _conn(path) as c:
             c.execute("INSERT INTO users (username, auth_salt, auth_hash, kdf_salt) VALUES (?,?,?,?)",
                       (username, auth_salt, crypto.hash_password(password, auth_salt), kdf_salt))
+            _log(c, username, "register")
     except sqlite3.IntegrityError:
         raise AuthError("Username already taken")
     return crypto.derive_key(password, kdf_salt)
@@ -70,6 +102,7 @@ def _record_failure(c, username, now):
     fails = (row[0] if row else 0) + 1
     locked = now + min(BASE_LOCK * 2 ** (fails - MAX_FAILS), MAX_LOCK) if fails >= MAX_FAILS else 0
     c.execute("INSERT OR REPLACE INTO attempts VALUES (?,?,?)", (username, fails, locked))
+    _log(c, username, "login_failed" if not locked else "account_locked", now)
     c.commit()
 
 
@@ -112,6 +145,7 @@ def login(username: str, password: str, otp: str | None = None, path=DB, now: fl
                 _record_failure(c, username, now)
                 raise AuthError("Invalid authentication code")
         c.execute("DELETE FROM attempts WHERE username=?", (username,))
+        _log(c, username, "login_ok", now)
         c.commit()
         return key
     finally:
@@ -134,12 +168,14 @@ def enable_mfa(username: str, key: bytes, secret: str, code: str, path=DB, now: 
         c.execute("UPDATE users SET mfa_blob=?, recovery=? WHERE username=?",
                   (crypto.encrypt(key, {"secret": secret, "last": counter}, aad=f"mfa|{username}".encode()),
                    json.dumps([crypto.hash_token(x) for x in codes]), username))
+        _log(c, username, "mfa_enabled")
     return codes
 
 
 def disable_mfa(username: str, path=DB):
     with _conn(path) as c:
         c.execute("UPDATE users SET mfa_blob=NULL, recovery=NULL WHERE username=?", (username,))
+        _log(c, username, "mfa_disabled")
 
 
 def save_vault(username: str, blob: bytes, path=DB):
@@ -190,7 +226,7 @@ def get_budget(username: str, key: bytes, path=DB, default=150.0) -> float:
 def delete_account(username: str, path=DB):
     """Right-to-erasure: removes all of a user's data."""
     with _conn(path) as c:
-        for t in ("tx", "settings", "users", "attempts", "vault"):
+        for t in ("tx", "settings", "users", "attempts", "vault", "audit"):
             c.execute(f"DELETE FROM {t} WHERE username=?", (username,))
 
 
@@ -199,6 +235,7 @@ def issue_api_token(username: str, path=DB) -> str:
     token = secrets.token_urlsafe(32)
     with _conn(path) as c:
         c.execute("UPDATE users SET token_hash=? WHERE username=?", (crypto.hash_token(token), username))
+        _log(c, username, "api_token_issued")
     return token
 
 

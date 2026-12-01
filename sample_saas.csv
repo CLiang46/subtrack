@@ -1,0 +1,9 @@
+tool,vendor_category,seats,active_users,price_per_seat_month,renewal_date
+Slack,Chat,50,31,8.75,2026-12-20
+Microsoft Teams,Chat,50,12,4.00,2027-03-01
+Zoom,Video,40,9,15.99,2026-12-28
+Figma,Design,15,14,15.00,2027-02-10
+Adobe Creative Cloud,Design,10,3,54.99,2026-12-15
+Salesforce,CRM,25,24,75.00,2027-05-01
+Notion,Docs,50,44,8.00,2027-01-20
+GitHub,Dev,30,29,4.00,2027-06-30

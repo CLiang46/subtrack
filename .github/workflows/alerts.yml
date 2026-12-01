@@ -1,0 +1,23 @@
+name: Renewal alerts
+on:
+  schedule:
+    - cron: "0 13 * * *"
+  workflow_dispatch:
+jobs:
+  alerts:
+    runs-on: ubuntu-latest
+    # Needs repo secrets: SMTP_HOST, SMTP_USER, SMTP_PASS, ALERT_TO. Skipped until they are set.
+    if: ${{ vars.ENABLE_ALERTS == 'true' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - run: python alerts.py --csv sample_data.csv --to "$ALERT_TO" --days 7 --send
+        env:
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASS: ${{ secrets.SMTP_PASS }}
+          ALERT_TO: ${{ secrets.ALERT_TO }}

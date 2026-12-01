@@ -276,3 +276,100 @@ def test_vault_browser_interop():
     assert crypto.vault_open("js-pass-2", browser_blob) == "hello from browser"
 
 
+
+
+# ---- v3 features ----
+SAMPLE = lambda: (load_transactions("sample_data.csv"))
+
+
+def test_cancellation_plan_and_affiliate():
+    from plans import cancellation_plan
+    df = SAMPLE()
+    p = cancellation_plan(detect_subscriptions(df))
+    assert not p.empty and (p["cancel_url"].str.startswith("http") | (p["cancel_url"] == "")).all()
+    assert (p["est_affiliate_revenue"] >= 0).all()
+    assert p["annual_saving"].sum() > 0
+
+
+def test_price_history_and_alerts():
+    from pricing import price_alerts, price_history
+    df = SAMPLE()
+    subs = detect_subscriptions(df)
+    h = price_history(df, subs)
+    assert len(h) >= 1 and (h["new_price"] > h["old_price"]).any()
+    alerts = price_alerts(subs, df["date"].max())
+    assert any("NETFLIX" in a.upper() for a in alerts)
+
+
+def test_household_split_and_settlement():
+    from household import settle, split_costs
+    active = pd.DataFrame({"merchant": ["A", "B"], "annual_cost": [120.0, 240.0]})
+    r = split_costs(active, {"A": ["ann", "bob"], "B": ["ann", "bob", "cy", "di"]}, {"A": "ann", "B": "bob"})
+    assert r["share"]["ann"] == 10 and r["share"]["cy"] == 5
+    assert round(sum(r["balance"].values()), 2) == 0
+    owed = sum(a for _, _, a in r["settlements"])
+    assert owed == pytest.approx(sum(b for b in r["balance"].values() if b > 0))
+    assert settle({"x": 5, "y": -5}) == [("y", "x", 5.0)]
+
+
+def test_saas_waste_analysis():
+    from business import analyze_saas, load_saas
+    df = load_saas("sample_saas.csv")
+    r = analyze_saas(df, "2026-12-01")
+    assert r["wasted_monthly"] > 0 and 0 < r["waste_pct"] < 100
+    assert "Chat" in r["overlaps"] and "Adobe Creative Cloud" in r["low_utilization"]
+    assert "Zoom" in set(r["renewing_soon"]["tool"])
+    with pytest.raises(ValueError):
+        load_saas(io.StringIO("tool,seats\nx,1"))
+
+
+def test_ml_categorizer_generalises():
+    from ml_categorizer import smart_categorize
+    assert smart_categorize("NETFLIX") == "Streaming"  # rules win
+    assert smart_categorize("SPOTFY PREMIUM") == "Streaming"  # typo the rules miss
+    assert smart_categorize("PANERA BREAD") == "Dining"
+    assert smart_categorize("QZXW VVKP") == "Uncategorized"
+
+
+def test_renewal_email_builds():
+    from alerts import build_email
+    df = SAMPLE()
+    subs = detect_subscriptions(df)
+    msg = build_email(subs, df["date"].max(), "me@example.com", days=30)
+    assert msg is not None and msg["To"] == "me@example.com" and "renewing" in msg["Subject"]
+    assert build_email(subs.iloc[0:0], df["date"].max(), "me@example.com") is None
+
+
+def test_plaid_sync_with_fake_http():
+    from plaid_sync import PlaidClient, PlaidError
+    calls = []
+
+    def post(path, body):
+        calls.append(path)
+        if path == "/sandbox/public_token/create":
+            return {"public_token": "pt"}
+        if path == "/item/public_token/exchange":
+            return {"access_token": "at"}
+        return {"added": [{"date": "2026-01-02", "name": "NETFLIX", "merchant_name": "Netflix", "amount": 15.49},
+                          {"date": "2026-01-03", "name": "PAYROLL", "amount": -2000},
+                          {"date": "2026-01-04", "name": "PENDING", "amount": 5, "pending": True}],
+                "next_cursor": "c", "has_more": False}
+    cl = PlaidClient("id", "secret", post=post)
+    df = cl.sync_transactions(cl.create_sandbox_token())
+    assert list(df["description"]) == ["Netflix"] and df["amount"].iloc[0] == 15.49
+    with pytest.raises(PlaidError):
+        PlaidClient(client_id="", secret="")
+
+
+def test_audit_log_has_no_secrets(db):
+    storage.register("eve", "correct horse battery", path=db)
+    for _ in range(5):
+        with pytest.raises(storage.AuthError):
+            storage.login("eve", "wrong password!!", path=db)
+    events = [e["event"] for e in storage.audit_log("eve", path=db)]
+    assert "register" in events and events.count("login_failed") == 4 and "account_locked" in events
+    assert "correct horse" not in str(storage.audit_log(path=db))
+    s = storage.admin_stats(path=db)
+    assert s["users"] == 1 and s["locked_now"] == 1
+    storage.delete_account("eve", path=db)
+    assert storage.audit_log("eve", path=db) == []

@@ -72,6 +72,8 @@ def detect_subscriptions(df: pd.DataFrame, min_occurrences: int = 3, tolerance: 
 def active_subscriptions(subs: pd.DataFrame, today) -> pd.DataFrame:
     """Subscriptions whose last charge is within 1.6x their billing interval."""
     today = pd.Timestamp(today)
+    if subs.empty:
+        return subs
     steps = subs["period"].map(lambda p: PERIODS[p][3])
     return subs[(today - subs["last_charge"]).dt.days <= steps * 1.6]
 
