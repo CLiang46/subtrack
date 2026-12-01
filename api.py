@@ -1,0 +1,45 @@
+"""REST API: POST a CSV, get subscriptions + insights as JSON.  Run: uvicorn api:app"""
+import io
+
+import pandas as pd
+from fastapi import FastAPI, File, HTTPException, UploadFile
+
+from analysis import (detect_anomalies, detect_subscriptions, health_score, load_transactions,
+                      savings_insights, upcoming_renewals)
+
+app = FastAPI(title="SubTrack API", version="1.0")
+
+
+def _dates(frame, col):
+    frame = frame.copy()
+    frame[col] = pd.to_datetime(frame[col]).dt.strftime("%Y-%m-%d")
+    return frame.to_dict("records")
+
+
+@app.get("/health")
+def health():
+    return {"status": "ok"}
+
+
+@app.post("/analyze")
+async def analyze(file: UploadFile = File(...)):
+    try:
+        df = load_transactions(io.BytesIO(await file.read()))
+    except Exception as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    today = df["date"].max()
+    subs = detect_subscriptions(df)
+    tips = savings_insights(subs, today)
+    return {
+        "as_of": today.strftime("%Y-%m-%d"),
+        "health_score": health_score(df, subs, tips),
+        "annual_recurring_cost": float(subs["annual_cost"].sum()),
+        "potential_savings": round(sum(t["est_savings"] for t in tips), 2),
+        "subscriptions": subs.assign(
+            first_charge=subs["first_charge"].dt.strftime("%Y-%m-%d"),
+            last_charge=subs["last_charge"].dt.strftime("%Y-%m-%d"),
+            next_charge=subs["next_charge"].dt.strftime("%Y-%m-%d")).to_dict("records"),
+        "insights": tips,
+        "upcoming_renewals": _dates(upcoming_renewals(subs, today), "next_charge"),
+        "anomalies": _dates(detect_anomalies(df, subs), "date"),
+    }
